@@ -3,6 +3,7 @@
     "plugins/markdown",
     "plugins/summarize",
     "node_modules/jsdoc-mermaid",
+    "workdocs/jsdocs-import-attributes.cjs",
     "node_modules/better-docs/typescript",
     "node_modules/better-docs/category"
   ],

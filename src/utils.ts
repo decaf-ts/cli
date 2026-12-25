@@ -38,7 +38,9 @@ export class CLIUtils {
 
   /**
    * @description Normalizes module imports to handle both ESM and CommonJS formats
-   * @summary Properly imports JavaScript files regardless of their module format by handling the ESM wrapper for CommonJS modules
+   * @summary Properly imports JavaScript files regardless of their module format by
+   * unwrapping the ESM `default` export and repeatedly unwrapping nested `__esModule`
+   * default wrappers (with a cycle guard) until the concrete module value is reached.
    *
    * @template T The type of the imported module
    * @param {Promise<T>} importPromise The promise returned by the dynamic import
@@ -47,9 +49,21 @@ export class CLIUtils {
    */
   static async normalizeImport<T>(importPromise: Promise<T>): Promise<T> {
     // CommonJS's `module.exports` is wrapped as `default` in ESModule.
-    return importPromise.then(
-      (m: unknown) => ((m as { default: T }).default || m) as T
-    );
+    return importPromise.then((m: unknown) => {
+      let current = ((m as { default?: T }).default || m) as unknown;
+      const seen = new Set<unknown>([m]);
+      while (
+        current &&
+        (typeof current === "object" || typeof current === "function") &&
+        (current as { __esModule?: unknown }).__esModule === true &&
+        (current as { default?: unknown }).default !== undefined &&
+        !seen.has(current)
+      ) {
+        seen.add(current);
+        current = (current as { default: unknown }).default;
+      }
+      return current as T;
+    });
   }
 
   /**

@@ -1,45 +1,37 @@
 import { Command } from "commander";
 import fs from "fs";
 import path from "path";
-import { CLI_FILE_NAME } from "./constants";
+import { LoggedClass, Logger } from "@decaf-ts/logging";
 import { CLIUtils } from "./utils";
-import {
-  LoggedClass,
-  LogLevel,
-  LogParameterDescriptor,
-  Logging,
-  Logger,
-} from "@decaf-ts/logging";
 import { banners, colorPalettes } from "./banners";
 import { readSlogans } from "./slogans";
 import { DecafCLieEnvironment } from "./environment";
 import buildModule from "./build-module/cli-module";
 import releaseModule from "./release-module/cli-module";
 import utilsModule from "./utils-module/cli-module";
+import {
+  DEFAULT_LOG_LEVEL,
+  applyLoggingConfig,
+  configureModuleLogging,
+  resolveLogLevel,
+} from "./logging";
+import {
+  BannerLayout,
+  buildBannerLayouts,
+  renderBanner,
+  selectBannerLayout as selectLayout,
+} from "./banner-renderer";
+import {
+  crawl as crawlModules,
+  findModuleRoot,
+  getHostPath,
+  getPackageNameFromRoot,
+  getScopePackageRoots,
+  getSiblingPackageRoots,
+  isCommandInstance,
+} from "./module-discovery";
+import { SloganPool } from "./slogan-pool";
 
-const DEFAULT_LOG_LEVEL = LogLevel.info;
-const DEFAULT_PATTERN =
-  "{level} [{timestamp}] {app} {context} {separator} {message} {stack}";
-const EFFECTIVE_FORMAT =
-  typeof DecafCLieEnvironment.format === "string"
-    ? DecafCLieEnvironment.format
-    : Logging.getConfig().format;
-const basePatternCandidate =
-  typeof DecafCLieEnvironment.pattern === "string" &&
-  DecafCLieEnvironment.pattern.includes("{")
-    ? DecafCLieEnvironment.pattern
-    : (Logging.getConfig().pattern ?? DEFAULT_PATTERN);
-const PATTERN_WITH_PID = basePatternCandidate.includes("{pId}")
-  ? basePatternCandidate
-  : `${basePatternCandidate}{pId}`;
-
-const applyLoggingConfig = (level: LogLevel) => {
-  Logging.setConfig({
-    level,
-    format: EFFECTIVE_FORMAT,
-    pattern: PATTERN_WITH_PID,
-  });
-};
 const CLI_PACKAGE_NAME = "@decaf-ts/cli";
 
 type CliModuleFactory = () => Command;
@@ -50,55 +42,25 @@ const INCLUDED_MODULE_FACTORIES: CliModuleFactory[] = [
   utilsModule,
 ];
 
-type BannerLayout = {
-  lines: string[];
-  width: number;
-  indent: number;
+let bannerLayouts: BannerLayout[] | undefined;
+
+const resolveModuleRoot = (): string => {
+  if (typeof __dirname === "string") {
+    return findModuleRoot(path.resolve(__dirname, ".."));
+  }
+  const entry = process.argv[1];
+  if (entry) {
+    return findModuleRoot(path.resolve(path.dirname(entry), "..", ".."));
+  }
+  return findModuleRoot(process.cwd());
 };
 
-const stripTrailingSpaces = (line: string) => line.replace(/\s+$/u, "");
-
-const getLeadingSpaceCount = (line: string) =>
-  line.length - line.trimStart().length;
-
-const normalizeBanner = (banner: string): BannerLayout => {
-  const lines = banner
-    .split("\n")
-    .map(stripTrailingSpaces)
-    .filter((line) => line.trim().length > 0);
-
-  const width = lines.reduce((max, line) => Math.max(max, line.length), 0);
-  const indent = lines.reduce(
-    (min, line) => Math.min(min, getLeadingSpaceCount(line)),
-    Number.POSITIVE_INFINITY
-  );
-
-  return {
-    lines,
-    width,
-    indent: Number.isFinite(indent) ? indent : 0,
-  };
+const getBannerLayouts = (): BannerLayout[] => {
+  if (!bannerLayouts) {
+    bannerLayouts = buildBannerLayouts(banners);
+  }
+  return bannerLayouts;
 };
-
-const BANNER_LAYOUTS = banners.map(normalizeBanner);
-
-const pIdDescriptor: LogParameterDescriptor = {
-  key: "pId",
-  render(payload) {
-    if (payload.config.logLevel === false) return undefined;
-    return `, pid: ${process.pid.toString()}`;
-  },
-  style(rendered, payload) {
-    return payload.applyTheme(rendered, "context");
-  },
-};
-
-try {
-  Logging.register(pIdDescriptor);
-} catch (e: unknown) {
-  throw new Error(`Failed to register process ID logging parameter: ${e}`, { cause: e });
-}
-applyLoggingConfig(DEFAULT_LOG_LEVEL);
 
 /**
  * @description Utility class to handle CLI functionality from all Decaf modules
@@ -122,9 +84,7 @@ export class CliWrapper extends LoggedClass {
   private modules: Record<string, Command> = {};
   private includedModuleNames: Set<string> = new Set();
   private readonly rootPath: string;
-
-  private moduleSlogans: Record<string, string[]> = {};
-  private globalSlogans: string[] = [];
+  private readonly slogans: SloganPool;
   private readonly logLevelAttached = new WeakSet<Command>();
   private bannerPrinted = false;
 
@@ -135,7 +95,12 @@ export class CliWrapper extends LoggedClass {
     private crawlLevels = 4
   ) {
     super();
-    this.rootPath = this.findModuleRoot(path.resolve(__dirname, ".."));
+    this.rootPath = resolveModuleRoot();
+    this.slogans = new SloganPool(
+      this.rootPath,
+      this.basePath,
+      this.log
+    );
   }
 
   /**
@@ -184,21 +149,22 @@ export class CliWrapper extends LoggedClass {
     let name: string;
 
     try {
+      await configureModuleLogging(filePath);
       let module = await CLIUtils.loadFromFile(filePath);
 
       name = module.name as string;
       if (module instanceof Function) module = module() as any;
       if (module instanceof Promise) module = await module;
 
-      if (!this.isCommandInstance(module))
+      if (!isCommandInstance(module))
         throw new Error(
           `You should export the instantiated Commands class as default.`
         );
 
       this.ensureLogLevelSupport(module);
 
-      const moduleRoot = this.findModuleRoot(path.dirname(filePath));
-      const packageName = this.getPackageNameFromRoot(moduleRoot);
+      const moduleRoot = findModuleRoot(path.dirname(filePath));
+      const packageName = getPackageNameFromRoot(moduleRoot);
       if (
         packageName === CLI_PACKAGE_NAME &&
         this.includedModuleNames.has(name)
@@ -227,10 +193,7 @@ export class CliWrapper extends LoggedClass {
 
     try {
       const records = readSlogans(log, moduleRoot);
-      const strings = this.extractSloganStrings(records);
-      if (strings.length) {
-        this.moduleSlogans[name] = strings;
-      }
+      this.slogans.setModuleSlogans(name, records);
     } catch (e: unknown) {
       console.error(`Failed to load slogans for ${name}: ${e}`);
     }
@@ -271,16 +234,16 @@ export class CliWrapper extends LoggedClass {
     this.updateLogLevel(DEFAULT_LOG_LEVEL);
     this.loadIncludedModules();
 
-    const basePath = this.getHostPath();
+    const basePath = getHostPath(this.rootPath, this.basePath);
     const seen = new Set<string>();
     await this.loadModulesFromPath(basePath, seen, log);
 
-    const scopePaths = this.getScopePackageRoots();
+    const scopePaths = getScopePackageRoots(this.rootPath, basePath);
     for (const scopePath of scopePaths) {
       await this.loadModulesFromPath(scopePath, seen, log);
     }
 
-    const siblingPackageRoots = this.getSiblingPackageRoots();
+    const siblingPackageRoots = getSiblingPackageRoots(this.rootPath);
     for (const siblingRoot of siblingPackageRoots) {
       await this.loadModulesFromPath(siblingRoot, seen, log);
     }
@@ -302,7 +265,7 @@ export class CliWrapper extends LoggedClass {
         }
 
         const command = factory();
-        if (!this.isCommandInstance(command)) {
+        if (!isCommandInstance(command)) {
           continue;
         }
         this.ensureLogLevelSupport(command);
@@ -376,117 +339,6 @@ export class CliWrapper extends LoggedClass {
     }
   }
 
-  private getScopePackageRoots(): string[] {
-    const scopeRoots = new Set<string>();
-    const candidates = [this.rootPath];
-    const hostPath = this.getHostPath();
-    if (hostPath !== this.rootPath) {
-      candidates.push(hostPath);
-    }
-
-    for (const candidate of candidates) {
-      const scopeDir = path.join(candidate, "node_modules", "@decaf-ts");
-      try {
-        if (!fs.existsSync(scopeDir) || !fs.statSync(scopeDir).isDirectory()) {
-          continue;
-        }
-
-        const entries = fs.readdirSync(scopeDir, { withFileTypes: true });
-        for (const entry of entries) {
-          if (!entry.isDirectory()) continue;
-          scopeRoots.add(path.join(scopeDir, entry.name));
-        }
-      } catch {
-        // ignore inaccessible nodes
-      }
-    }
-
-    return Array.from(scopeRoots);
-  }
-
-  private findEnclosingNodeModules(startPath: string): string | undefined {
-    let current = startPath;
-    const root = path.parse(startPath).root;
-    while (current && current !== root) {
-      if (path.basename(current) === "node_modules") {
-        return current;
-      }
-      const parent = path.dirname(current);
-      if (parent === current) break;
-      current = parent;
-    }
-    if (path.basename(root) === "node_modules") {
-      return root;
-    }
-    return undefined;
-  }
-
-  private getSiblingPackageRoots(): string[] {
-    const nodeModulesRoot = this.findEnclosingNodeModules(this.rootPath);
-    if (!nodeModulesRoot) {
-      return [];
-    }
-
-    const siblingRoots = new Set<string>();
-
-    try {
-      const entries = fs.readdirSync(nodeModulesRoot, {
-        withFileTypes: true,
-      });
-
-      for (const entry of entries) {
-        if (!entry.isDirectory() || entry.name.startsWith(".")) {
-          continue;
-        }
-
-        const entryPath = path.join(nodeModulesRoot, entry.name);
-
-        if (entry.name.startsWith("@")) {
-          try {
-            const scopedEntries = fs.readdirSync(entryPath, {
-              withFileTypes: true,
-            });
-            for (const scopedEntry of scopedEntries) {
-              if (!scopedEntry.isDirectory()) continue;
-              const scopedPath = path.join(entryPath, scopedEntry.name);
-              if (scopedPath === this.rootPath) continue;
-              siblingRoots.add(scopedPath);
-            }
-          } catch {
-            continue;
-          }
-          continue;
-        }
-
-        if (entryPath === this.rootPath) {
-          continue;
-        }
-        siblingRoots.add(entryPath);
-      }
-    } catch {
-      // Ignore node_modules access problems
-    }
-
-    return Array.from(siblingRoots);
-  }
-
-  private getHostPath(): string {
-    return path.resolve(this.rootPath, this.basePath);
-  }
-
-  private getPackageNameFromRoot(root: string): string | undefined {
-    try {
-      const pkgPath = path.join(root, "package.json");
-      if (!fs.existsSync(pkgPath)) {
-        return undefined;
-      }
-      const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-      return typeof pkg.name === "string" ? pkg.name : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
   private ensureLogLevelSupport(command: Command) {
     if (this.logLevelAttached.has(command)) {
       return;
@@ -516,21 +368,7 @@ export class CliWrapper extends LoggedClass {
   }
 
   private updateLogLevel(level?: string) {
-    const resolvedLevel = this.resolveLogLevel(level);
-    applyLoggingConfig(resolvedLevel);
-  }
-
-  private resolveLogLevel(level?: string): LogLevel {
-    if (!level) return DEFAULT_LOG_LEVEL;
-    const normalized = level.toLowerCase();
-    const options = Object.values(LogLevel) as string[];
-    if (options.includes(normalized)) {
-      return normalized as LogLevel;
-    }
-    console.warn(
-      `Unknown log level "${level}" provided; falling back to ${DEFAULT_LOG_LEVEL}`
-    );
-    return DEFAULT_LOG_LEVEL;
+    applyLoggingConfig(resolveLogLevel(level));
   }
 
   /**
@@ -544,187 +382,30 @@ export class CliWrapper extends LoggedClass {
    * @private
    */
   private crawl(basePath: string, levels: number = 2) {
-    if (levels < 0) return [];
-    return fs.readdirSync(basePath).reduce((accum: string[], file) => {
-      file = path.join(basePath, file);
-      if (fs.statSync(file).isDirectory()) {
-        if (levels > 0) {
-          accum.push(...this.crawl(file, levels - 1));
-        }
-      } else if (file.match(new RegExp(`${CLI_FILE_NAME}\\.[cm]js$`, "gm"))) {
-        accum.push(file);
-      }
-      return accum;
-    }, []);
+    return crawlModules(basePath, levels);
   }
 
-  private findModuleRoot(initialDir: string): string {
-    let current = initialDir;
-    const root = path.parse(initialDir).root;
-    while (true) {
-      if (fs.existsSync(path.join(current, "package.json"))) {
-        return current;
-      }
-      if (current === root) break;
-      const parent = path.dirname(current);
-      if (parent === current) break;
-      current = parent;
-    }
-    return initialDir;
-  }
-
+  /**
+   * @description Selects a slogan for the banner.
+   * @summary Delegates to the underlying {@link SloganPool}, optionally prioritizing a
+   * specific module's slogans.
+   * @protected
+   * @param {string} [priorityModule] - Module name whose slogans should be preferred.
+   * @returns {string} The selected slogan.
+   */
   protected getSlogan(priorityModule?: string): string {
-    this.ensureGlobalSlogans();
-    const priority = priorityModule
-      ? this.moduleSlogans[priorityModule] || []
-      : [];
-    const others = this.otherSlogans(priorityModule);
-
-    if (!priority.length && !others.length) {
-      return "Decaf: strongly brewed TypeScript.";
-    }
-
-    if (!priority.length) {
-      return others[Math.floor(Math.random() * others.length)];
-    }
-
-    if (!others.length) {
-      return priority[Math.floor(Math.random() * priority.length)];
-    }
-
-    const pool = this.buildBalancedSloganPool(priority, others);
-    return pool[Math.floor(Math.random() * pool.length)];
+    return this.slogans.getSlogan(priorityModule);
   }
 
-  private otherSlogans(priorityModule?: string): string[] {
-    const modules = Object.entries(this.moduleSlogans)
-      .filter(([name]) => name !== priorityModule)
-      .flatMap(([, slogans]) => slogans);
-    if (this.globalSlogans.length === 0 && modules.length === 0) {
-      return [];
-    }
-    return [...this.globalSlogans, ...modules];
-  }
-
-  private buildBalancedSloganPool(
-    primary: string[],
-    secondary: string[]
-  ): string[] {
-    const targetLength = Math.max(primary.length, secondary.length);
-    const primaryBucket = this.repeatToLength(primary, targetLength);
-    const secondaryBucket = this.repeatToLength(secondary, targetLength);
-    const result: string[] = [];
-    for (let i = 0; i < targetLength; i++) {
-      result.push(primaryBucket[i]);
-      result.push(secondaryBucket[i]);
-    }
-    return result;
-  }
-
-  private repeatToLength(values: string[], targetLength: number): string[] {
-    if (!values.length || targetLength <= 0) return [];
-    return Array.from({ length: targetLength }, (_, index) => {
-      return values[index % values.length];
-    });
-  }
-
-  private ensureGlobalSlogans() {
-    if (this.globalSlogans.length > 0) return;
-    const log = this.log.for(this.ensureGlobalSlogans);
-    const gathered: string[] = [];
-
-    const basePaths = [this.rootPath];
-    const hostPath = path.resolve(this.rootPath, this.basePath);
-    if (hostPath !== this.rootPath) {
-      basePaths.push(hostPath);
-    }
-
-    for (const candidate of basePaths) {
-      this.collectSlogansFromPath(log, candidate, gathered);
-      this.collectSlogansFromScope(log, candidate, gathered);
-    }
-
-    this.collectSlogansFromSiblingPackages(log, gathered);
-
-    this.globalSlogans = gathered;
-  }
-
-  private collectSlogansFromPath(
-    log: any,
-    basePath: string,
-    accumulator: string[]
-  ) {
-    try {
-      const records = readSlogans(log, basePath);
-      if (!records) return;
-      for (const entry of records) {
-        if (entry && typeof entry.Slogan === "string" && entry.Slogan.trim()) {
-          accumulator.push(entry.Slogan.trim());
-        }
-      }
-    } catch {
-      // readSlogans already logs issues
-    }
-  }
-
-  private collectSlogansFromScope(
-    log: Logger,
-    basePath: string,
-    accumulator: string[]
-  ) {
-    const scopeDir = path.join(basePath, "node_modules", "@decaf-ts");
-    try {
-      if (!fs.existsSync(scopeDir) || !fs.statSync(scopeDir).isDirectory()) {
-        return;
-      }
-      const pkgs = fs.readdirSync(scopeDir);
-      for (const pkg of pkgs) {
-        const candidate = path.join(scopeDir, pkg);
-        try {
-          if (
-            !fs.existsSync(candidate) ||
-            !fs.statSync(candidate).isDirectory()
-          ) {
-            continue;
-          }
-          this.collectSlogansFromPath(log, candidate, accumulator);
-        } catch {
-          // ignore individual package errors
-        }
-      }
-    } catch {
-      // ignore scope directory errors
-    }
-  }
-
-  private collectSlogansFromSiblingPackages(
-    log: Logger,
-    accumulator: string[]
-  ) {
-    const siblings = this.getSiblingPackageRoots();
-    for (const sibling of siblings) {
-      this.collectSlogansFromPath(log, sibling, accumulator);
-    }
-  }
-
-  private extractSloganStrings(records?: { Slogan: string }[]): string[] {
-    if (!records || !records.length) return [];
-    return records
-      .map((entry) => (entry && entry.Slogan ? entry.Slogan.trim() : ""))
-      .filter((value) => value.length > 0);
-  }
-
-  private isCommandInstance(value: unknown): value is Command {
-    if (value instanceof Command) return true;
-    if (!value || typeof value !== "object") return false;
-    const candidate = value as Command;
-    return (
-      typeof candidate.parseAsync === "function" &&
-      typeof candidate.addCommand === "function" &&
-      typeof candidate.name === "function"
-    );
-  }
-
+  /**
+   * @description Prints the CLI banner once for the process.
+   * @summary Selects a slogan (preferring the module named by the arguments) and a fitting
+   * banner layout, then renders the banner. Subsequent calls are ignored, and slogan
+   * resolution failures fall back to the default Decaf slogan.
+   * @protected
+   * @param {string[]} [args] - CLI arguments used to infer the priority module.
+   * @returns {void}
+   */
   protected printBanner(args?: string[]) {
     if (this.bannerPrinted) {
       return;
@@ -754,52 +435,11 @@ export class CliWrapper extends LoggedClass {
   }
 
   private writeBanner(message: string, bannerLayout: BannerLayout) {
-    const paletteKeys = Object.keys(colorPalettes);
-    const palette =
-      colorPalettes[
-        paletteKeys[Math.floor(Math.random() * paletteKeys.length)]
-      ];
-
-    const messageWidth = Math.max(0, message.length);
-    const bannerLeftOffset =
-      messageWidth > bannerLayout.width
-        ? Math.floor((messageWidth - bannerLayout.width) / 2)
-        : bannerLayout.indent;
-    const bannerPrefix = " ".repeat(bannerLeftOffset);
-    const sloganPrefix =
-      messageWidth > bannerLayout.width
-        ? ""
-        : `${bannerPrefix}${" ".repeat(bannerLayout.width - messageWidth)}`;
-    const banner = [
-      ...bannerLayout.lines.map((line) => `${bannerPrefix}${line}`),
-      `${sloganPrefix}${message}`,
-    ];
-
-    const reset = "\x1b[0m";
-    const paletteLength = Math.max(1, palette.length);
-    for (let index = 0; index < banner.length; index++) {
-      const color = palette[index % paletteLength] || "";
-      process.stdout.write(`${color}${banner[index]}${reset}\n`);
-    }
+    renderBanner(message, bannerLayout, colorPalettes);
   }
 
   private selectBannerLayout(): BannerLayout {
-    const availableWidth = process.stdout.columns ?? Number.POSITIVE_INFINITY;
-    const fittingLayouts = BANNER_LAYOUTS.filter(
-      (layout) => layout.width <= availableWidth
-    );
-
-    const candidateLayouts = fittingLayouts.length
-      ? fittingLayouts
-      : BANNER_LAYOUTS.filter(
-          (layout) =>
-            layout.width ===
-            Math.min(...BANNER_LAYOUTS.map((candidate) => candidate.width))
-        );
-
-    return candidateLayouts[
-      Math.floor(Math.random() * candidateLayouts.length)
-    ];
+    return selectLayout(getBannerLayouts());
   }
 
   private getPriorityModule(args?: string[]): string | undefined {
@@ -846,10 +486,29 @@ export class CliWrapper extends LoggedClass {
     return await this.command.parseAsync(args);
   }
 
+  /**
+   * @description Accumulates additional values into the static CLI environment.
+   * @summary Merges the supplied object into the wrapper's static environment via
+   * `accumulate`, so later `getEnv` calls and `environment-export` reflect the update.
+   * @static
+   * @param {object} obj - Environment values to accumulate.
+   * @returns {void}
+   * @example
+   * CliWrapper.accumulateEnvironment({ feature: true });
+   */
   static accumulateEnvironment(obj: object) {
     this.env = this.env.accumulate(obj) as any;
   }
 
+  /**
+   * @description Returns the current static CLI environment.
+   * @summary Exposes the accumulated {@link DecafCLieEnvironment} values used by the CLI
+   * wrapper and the `environment-export` command.
+   * @static
+   * @returns {Object} The accumulated CLI environment.
+   * @example
+   * const env = CliWrapper.getEnv();
+   */
   static getEnv() {
     return this.env;
   }

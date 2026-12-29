@@ -7,6 +7,23 @@ const CLI_MODULE_EXTENSIONS =
   typeof __dirname === "undefined" ? "[cm]?js" : "[cm]js";
 
 /**
+ * @description Commander help-grouping methods required for compatibility.
+ * @summary Lists the `Command` methods introduced in commander >= 14 that the CLI
+ * relies on when building grouped help output. A discovered command instance must
+ * expose every listed method as a function to be treated as compatible; foreign
+ * instances from older majors (for example commander@13) lack them and must be
+ * skipped before commander@15 help rendering calls `sub.helpGroup()`.
+ * @constant COMMAND_COMPATIBILITY_METHODS
+ * @type {string[]}
+ * @memberOf module:CLI
+ */
+const COMMAND_COMPATIBILITY_METHODS = [
+  "helpGroup",
+  "commandsGroup",
+  "optionsGroup",
+] as const;
+
+/**
  * @description Recursively finds CLI module files under a directory.
  * @summary Walks `basePath` up to `levels` nested directory levels and collects files whose
  * name matches {@link CLI_FILE_NAME} with a JavaScript/CommonJS module extension.
@@ -233,12 +250,16 @@ export function getPackageNameFromRoot(root: string): string | undefined {
 }
 
 /**
- * @description Checks whether a value is a Commander command instance.
- * @summary Accepts real `Command` instances or compatible object shapes exposing
- * `parseAsync`, `addCommand`, and `name` functions, allowing multiple bundles of commander
- * to interoperate.
+ * @description Checks whether a value has the basic shape of a Commander command.
+ * @summary Accepts real `Command` instances or object shapes exposing `parseAsync`,
+ * `addCommand`, and `name` functions, allowing multiple bundles of commander to
+ * interoperate at a structural level. This is only a basic shape guard: it does not
+ * verify that the instance exposes the help-grouping methods the CLI requires, so
+ * callers must pair it with {@link isCompatibleCommandInstance} before registering a
+ * discovered module. Modules must be built against commander >= 14 to remain
+ * compatible.
  * @param {unknown} value - Value to test.
- * @returns {boolean} `true` when the value can be treated as a Commander command.
+ * @returns {boolean} `true` when the value has the basic Commander command shape.
  * @function isCommandInstance
  * @example
  * const ready = isCommandInstance(module);
@@ -252,5 +273,28 @@ export function isCommandInstance(value: unknown): value is Command {
     typeof candidate.parseAsync === "function" &&
     typeof candidate.addCommand === "function" &&
     typeof candidate.name === "function"
+  );
+}
+
+/**
+ * @description Checks whether a value is a Commander command compatible with the CLI.
+ * @summary First verifies the basic command shape with {@link isCommandInstance}, then
+ * requires every help-grouping method in {@link COMMAND_COMPATIBILITY_METHODS}
+ * (`helpGroup`, `commandsGroup`, and `optionsGroup`, introduced in commander >= 14)
+ * to be a function. Foreign command instances from older commander majors, such as
+ * commander@13, pass the basic shape check but lack these methods and would crash
+ * commander@15 help rendering via `sub.helpGroup()`, so the loader skips them.
+ * @param {unknown} value - Value to test.
+ * @returns {boolean} `true` when the value is a command instance from a compatible commander major.
+ * @function isCompatibleCommandInstance
+ * @example
+ * const compatible = isCompatibleCommandInstance(module);
+ * @memberOf module:CLI
+ */
+export function isCompatibleCommandInstance(value: unknown): value is Command {
+  if (!isCommandInstance(value)) return false;
+  const candidate = value as unknown as Record<string, unknown>;
+  return COMMAND_COMPATIBILITY_METHODS.every(
+    (method) => typeof candidate[method] === "function"
   );
 }

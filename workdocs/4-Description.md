@@ -21,6 +21,7 @@ The Decaf-ts CLI is a powerful and extensible command-line interface framework d
 3. **CLI Module System**: A standardized way for Decaf-ts packages to expose CLI functionality:
    - Modules are discovered by compiled filename (`cli-module.js` or `cli-module.cjs`; source files are named `cli-module.ts`)
    - The default export must be a function returning a Commander `Command` (optionally a `Promise<Command>`); the loader reads the function name before invoking it
+   - Discovered commands must be compatible with the CLI's commander major (>=14), exposing `helpGroup`, `commandsGroup`, and `optionsGroup`. Instances from older commander majors (for example commander@13) are skipped with a verbose log message instead of being registered, because commander@15 help rendering calls `sub.helpGroup()` and crashes on them
    - Modules can define their own subcommands and options
 
 #### Key Features

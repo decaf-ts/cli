@@ -29,6 +29,7 @@ import {
   getScopePackageRoots,
   getSiblingPackageRoots,
   isCommandInstance,
+  isCompatibleCommandInstance,
 } from "./module-discovery";
 import { SloganPool } from "./slogan-pool";
 
@@ -119,30 +120,47 @@ export class CliWrapper extends LoggedClass {
 
   /**
    * @description Loads and registers a module from a file
-   * @summary Dynamically imports a CLI module from the specified file path, initializes it, and registers it in the modules collection
+   * @summary Dynamically imports a CLI module from the specified file path, resolves its
+   * command instance, and registers it in the modules collection. After the basic
+   * command shape check, the module is validated with
+   * {@link isCompatibleCommandInstance}; when the discovered instance comes from an
+   * incompatible commander major (missing `helpGroup`, `commandsGroup`, or
+   * `optionsGroup`, as with commander@13), the loader logs the skip reason at
+   * `verbose` level and resolves to `undefined` without registering the module. This
+   * prevents foreign commander instances from crashing commander@15 help rendering
+   * via `sub.helpGroup()`.
    *
    * @param {string} filePath Path to the module file to load
-   * @param {string} rootPath Repository root path to find the package.json
-   * @return {Promise<string>} A promise that resolves to the module name
+   * @returns {Promise<string | undefined>} A promise that resolves to the registered module name, or `undefined` when the module is skipped for commander incompatibility or already-registered built-in duplication
+   * @throws {Error} When module loading fails or the default export is not a command-like instance
    *
    * @private
    * @mermaid
    * sequenceDiagram
+   *   autonumber
    *   participant CliWrapper
    *   participant CLIUtils
    *   participant Module
    *
    *   CliWrapper->>CLIUtils: loadFromFile(filePath)
+   *   activate CLIUtils
    *   CLIUtils-->>CliWrapper: module
-   *   CliWrapper->>CliWrapper: Get module name
-   *   CliWrapper->>Command: new Command()
-   *   Command-->>CliWrapper: cmd
-   *   CliWrapper->>CLIUtils: initialize(cmd, path.dirname(rootPath))
-   *   CliWrapper->>Module: module()
-   *   Note over CliWrapper,Module: Handle Promise if needed
-   *   Module-->>CliWrapper: Command instance
-   *   CliWrapper->>CliWrapper: Store in modules[name]
-   *   CliWrapper-->>CliWrapper: Return name
+   *   deactivate CLIUtils
+   *   CliWrapper->>CliWrapper: Resolve factory, name, and awaited command
+   *   CliWrapper->>CliWrapper: isCommandInstance(module)
+   *   alt Not a command shape
+   *     CliWrapper-->>CliWrapper: throw export error
+   *   else Command shape
+   *     CliWrapper->>CliWrapper: isCompatibleCommandInstance(module)
+   *     alt Incompatible commander major
+   *       CliWrapper->>CliWrapper: log.verbose(skip reason)
+   *       CliWrapper-->>CliWrapper: return undefined
+   *     else Compatible commander major
+   *       CliWrapper->>CliWrapper: ensureLogLevelSupport(module)
+   *       CliWrapper->>CliWrapper: registerModule(name, module, moduleRoot)
+   *       CliWrapper-->>CliWrapper: return name
+   *     end
+   *   end
    */
   private async load(filePath: string): Promise<string | undefined> {
     const log = this.log.for(this.load);
@@ -160,6 +178,13 @@ export class CliWrapper extends LoggedClass {
         throw new Error(
           `You should export the instantiated Commands class as default.`
         );
+
+      if (!isCompatibleCommandInstance(module)) {
+        log.verbose(
+          `Skipping CLI module under ${filePath}: incompatible commander instance (requires helpGroup, commandsGroup, and optionsGroup).`
+        );
+        return undefined;
+      }
 
       this.ensureLogLevelSupport(module);
 

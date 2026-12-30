@@ -4,7 +4,7 @@
 
 A modular command-line interface framework for Decaf-ts that dynamically discovers and loads CLI modules from different packages. The CLI provides a unified entry point (`decaf`) for executing commands from various Decaf modules, making it easy to extend with new functionality without modifying the core CLI code.
 
-> Release docs refreshed on 2025-11-26. See [workdocs/reports/RELEASE_NOTES.md](./workdocs/reports/RELEASE_NOTES.md) for ticket summaries.
+> Release docs refreshed on 2025-11-26. See [workdocs/reports/DEPENDENCIES.md](./workdocs/reports/DEPENDENCIES.md) for the dependency report.
 
 ![Licence](https://img.shields.io/github/license/decaf-ts/cli.svg?style=plastic)
 ![GitHub language count](https://img.shields.io/github/languages/count/decaf-ts/cli?style=plastic)
@@ -34,7 +34,7 @@ A modular command-line interface framework for Decaf-ts that dynamically discove
 
 Documentation available [here](https://decaf-ts.github.io/cli/)
 
-Minimal size: 17.2 KB kb gzipped
+Minimal size: 15 KB kb gzipped
 
 
 ### Description
@@ -44,25 +44,28 @@ The Decaf-ts CLI is a powerful and extensible command-line interface framework d
 #### Core Components
 
 1. **CliWrapper**: The central class that manages the discovery, loading, and execution of CLI modules. It:
-   - Crawls the filesystem to find CLI module files
-   - Dynamically loads modules using JavaScript's import system
+   - Scans the project (`basePath`), installed `@decaf-ts/*` packages under `node_modules`, and sibling packages in the enclosing `node_modules` tree
+   - Dynamically loads modules using JavaScript's import system (ESM and CommonJS)
    - Registers commands with Commander.js
    - Provides a simple API for running commands
+   - Always registers the built-in `build`, `release`, and `utils` modules
 
-2. **CLIUtils**: A utility class that provides helper methods for:
-   - Loading modules from files
-   - Normalizing imports between ESM and CommonJS formats
-   - Retrieving package information (name, version)
-   - Initializing Commander.js commands
+2. **CLIUtils** (internal, `src/utils.ts`): A utility class that provides helper methods for:
+   - Loading modules from files (`loadFromFile`)
+   - Normalizing imports between ESM and CommonJS formats (`normalizeImport`)
+   - Retrieving package information (`packageName`, `packageVersion`)
+   - Initializing Commander.js commands (`initialize`)
+   - Currently not re-exported from `src/index.ts` (known gap recorded for CTO)
 
 3. **CLI Module System**: A standardized way for Decaf-ts packages to expose CLI functionality:
-   - Modules are discovered by filename (cli-module.js)
-   - Each module exports a function that returns a Commander.js Command object
+   - Modules are discovered by compiled filename (`cli-module.js` or `cli-module.cjs`; source files are named `cli-module.ts`)
+   - The default export must be a function returning a Commander `Command` (optionally a `Promise<Command>`); the loader reads the function name before invoking it
+   - Discovered commands must be compatible with the CLI's commander major (>=14), exposing `helpGroup`, `commandsGroup`, and `optionsGroup`. Instances from older commander majors (for example commander@13) are skipped with a verbose log message instead of being registered, because commander@15 help rendering calls `sub.helpGroup()` and crashes on them
    - Modules can define their own subcommands and options
 
 #### Key Features
 
-- **Dynamic Discovery**: Automatically finds CLI modules in the project and its dependencies
+- **Dynamic Discovery**: Automatically finds CLI modules in the project, `@decaf-ts` scope packages, and sibling packages
 - **Modular Architecture**: Each module can define its own commands independently
 - **Extensible**: New commands can be added without modifying the core CLI code
 - **Unified Interface**: All commands are accessible through the single `decaf` command
@@ -70,13 +73,15 @@ The Decaf-ts CLI is a powerful and extensible command-line interface framework d
 
 #### Technical Details
 
-The CLI uses a recursive filesystem crawler to find modules up to a configurable depth. It handles both ESM and CommonJS module formats, making it compatible with various JavaScript environments. The command structure follows the pattern:
+The CLI uses a recursive filesystem crawler to find modules up to a configurable depth (default `4`). It handles both ESM and CommonJS module formats, making it compatible with various JavaScript environments. The command structure follows the pattern:
 
 ```
 decaf <module> <command> [options]
 ```
 
-Where `<module>` is the name of a Decaf-ts module and `<command>` is a specific command provided by that module.
+Where `<module>` is the name of a Decaf-ts module (or a built-in such as `build`, `release`, or `utils`) and `<command>` is a specific command provided by that module.
+
+The package binary is `decaf`, built from `src/bin/cli.ts` to `lib/cjs/bin/cli.cjs` with a `#!/usr/bin/env node` shebang.
 
 
 ### How to Use
@@ -86,34 +91,41 @@ Where `<module>` is the name of a Decaf-ts module and `<command>` is a specific 
 
 #### Using the CLI
 
-The Decaf-ts CLI provides a unified command-line interface for all Decaf-ts modules. Here are some examples of how to use it:
+The Decaf-ts CLI provides a unified command-line interface for all Decaf-ts modules. Commander's built-in help lists the registered commands:
 
 ```bash
-# Get general help
+# Get general help (also `npx decaf -h`)
 npx decaf help
-
-# List all available modules
-npx decaf list
 
 # Get help for a specific module
 npx decaf help <module-name>
 
 # Run a command from a specific module
 npx decaf <module-name> <command> [options]
+
+# Built-in modules shipped with @decaf-ts/cli
+npx decaf build --help
+npx decaf release chain --help
+npx decaf release dispatch --help
+npx decaf utils --help
+npx decaf utils libraries
+npx decaf utils modules
 ```
+
+There is no `decaf list` command; use `npx decaf help` to list registered commands.
 
 #### Creating a CLI Module
 
-To create a CLI module for your Decaf-ts package, follow these steps:
+To create a CLI module for your Decaf-ts package:
 
-1. Create a file named `cli-module.ts` in your package:
+1. Create a source file named `cli-module.ts` inside a folder under `src/` (for example `src/hello-module/cli-module.ts`). Default-export a function returning a `Command` (the loader reads the function's `.name` before invoking it, so use a named function declaration):
 
 ```typescript
-import { Command } from "commander";
+import { Command } from "@decaf-ts/cli";
 
-export default function myModule(): Command {
-  return new Command()
-    .command("hello <name>")
+export default function helloModule(): Command {
+  return new Command("hello")
+    .argument("<name>")
     .description("Say hello to someone")
     .action((name: string) => {
       console.log(`Hello, ${name}!`);
@@ -121,26 +133,11 @@ export default function myModule(): Command {
 }
 ```
 
-2. Configure your TypeScript build to output the CLI module:
+Using the `Command` exported from `@decaf-ts/cli` (rather than `commander`) adds the standard decaf flags (`--version`, `--banner`, `--environmentFlag`, `--logLevel`, `--verbosity`, `--logFormat`, `--logStyle`, `--logPattern`) whenever `.action(...)` is called. The built-in module files use `commander` directly and declare their own flags.
 
-```json
-// tsconfig.cli.json
-{
-  "extends": "./tsconfig.json",
-  "compilerOptions": {
-    "outDir": "./dist/cli"
-  },
-  "include": ["src/cli-module.ts"]
-}
-```
+2. Build the package with its normal `build` / `build:prod` pipeline (`build-scripts` from `@decaf-ts/utils`) so the module is emitted as `lib/esm/.../cli-module.js` and `lib/cjs/.../cli-module.cjs`. The crawler matches compiled `.js` / `.cjs` files named `cli-module`; it does not load TypeScript sources at runtime.
 
-3. Add a build step to your package.json:
-
-```json
-"scripts": {
-  "build:cli": "tsc --project tsconfig.cli.json"
-}
-```
+3. Ensure the package is installed in the workspace tree. `CliWrapper` scans the project root plus `node_modules/@decaf-ts/*` packages and sibling packages in the enclosing `node_modules`.
 
 #### Using the CliWrapper Programmatically
 
@@ -149,11 +146,11 @@ You can also use the CliWrapper class programmatically in your own code:
 ```typescript
 import { CliWrapper } from "@decaf-ts/cli";
 
-// Create a new CLI wrapper with custom options
-const cli = new CliWrapper("./src", 2);
+// basePath defaults to the CLI module root; crawlLevels defaults to 4
+const cli = new CliWrapper("./", 4);
 
-// Run the CLI with custom arguments
-cli.run(process.argv)
+cli
+  .run(process.argv)
   .then(() => {
     console.log("CLI commands executed successfully");
   })
@@ -162,46 +159,32 @@ cli.run(process.argv)
   });
 ```
 
-#### Using CLIUtils
+#### Module loading helpers (internal CLIUtils)
 
-The CLIUtils class provides utility methods for working with CLI modules:
+`CLIUtils` is defined in `src/utils.ts` and used internally by `CliWrapper` to:
+- initialize a Commander command from a package's `package.json` (`initialize`)
+- read package metadata (`packageName` strips the `@scope/`; `packageVersion`)
+- load ESM/CommonJS modules from a path (`loadFromFile`, which unwraps the default export and rejects with `Failed to load from <path>`, preserving the original error on `cause`)
 
-```typescript
-import { CLIUtils } from "@decaf-ts/cli";
-import { Command } from "commander";
+> **Known packaging gap:** `src/index.ts` currently exports only `CliWrapper`, `Command`, and `environment`; it does not re-export `CLIUtils`. `import { CLIUtils } from "@decaf-ts/cli"` therefore fails (`does not provide an export named 'CLIUtils'`). Use `CliWrapper` or `Command` from the package root; the `CLIUtils` export defect is recorded for CTO (`cli/src/index.ts:1-3`).
 
-// Initialize a Command object with package information
-const command = new Command();
-CLIUtils.initialize(command, "./path/to/package");
+#### Built-in Modules
 
-// Get package information
-const version = CLIUtils.packageVersion("./path/to/package");
-const name = CLIUtils.packageName("./path/to/package");
+`@decaf-ts/cli` always registers three modules:
 
-// Load a CLI module from a file
-const modulePath = "./path/to/cli-module.js";
-CLIUtils.loadFromFile(modulePath)
-  .then((module) => {
-    const command = module();
-    console.log("Loaded command:", command.name());
-  })
-  .catch((error) => {
-    console.error("Error loading module:", error);
-  });
-```
+- `build`: forwards `--dev`, `--prod`, `--build-mode`, `--includes`, `--externals`, `--docs`, `--commands`, `--entry`, `--version` to `BuildScripts` from `@decaf-ts/utils`.
+- `release`: `release chain` (alias `run`) and `release dispatch` forwarding to `ReleaseChainCommand` / `ReleaseChainDispatchCommand`.
+- `utils`: `libraries`, `environment-export`, `print-all-banners`, `modules`, `run-all`, `npm-link`, `npm-token`, `tag-release`, `credentials` (`get`, `store`, `setup`, `git-helper`), `bundle`, and `build-docs`.
 
-#### Demo CLI Module
+#### FAQ / Known Issues
 
-The CLI package includes a demo module that shows how to create a simple command:
-
-```typescript
-// Run the demo command
-npx decaf demo command "hello world"
-
-// Output:
-// executed demo command with type variable: hello world
-```
-
+- **My module is not discovered.** Confirm the compiled output is named `cli-module.js` or `cli-module.cjs` within `crawlLevels` (default `4`) of the scanned package root, and that the default export is a function returning a `Command` (optionally a `Promise<Command>`).
+- **Why does `npx decaf list` fail?** There is no `list` command; `npx decaf help` lists registered commands and subcommands.
+- **The loader says the default export is not a Command.** After invoking the exported function and awaiting a returned promise, it checks the returned value for `parseAsync`, `addCommand`, and `name` methods.
+- **A discovered module is silently skipped.** When the command passes the basic shape check but lacks commander >= 14 help-grouping methods (`helpGroup`, `commandsGroup`, `optionsGroup`), the loader logs `Skipping CLI module under <file>: incompatible commander instance (...)` at `verbose` level and does not register it. This happens when a module bundles an older commander major such as commander@13; rebuild it against commander >= 14 so its help methods match the CLI's commander@15 runtime.
+- **A discovered module duplicates a built-in.** Built-ins are loaded first; a discovered module with the same module key/command name is skipped.
+- **Log level override.** `CliWrapper` attaches `--logLevel <level>` to discovered commands unless they already declare it; unknown levels fall back to `info` with a warning.
+- **`CLIUtils` import fails.** It is not exported from the package root yet (`cli/src/index.ts:1-3`); this is a source/export gap recorded for CTO. Use `CliWrapper` or `Command`.
 
 ## Coding Principles
 
@@ -221,7 +204,7 @@ npx decaf demo command "hello world"
   - etc;
 
 ## Release Documentation Hooks
-Stay aligned with the automated release pipeline by reviewing [Release Notes](./workdocs/reports/RELEASE_NOTES.md) and [Dependencies](./workdocs/reports/DEPENDENCIES.md) after trying these recipes (updated on 2025-11-26).
+Stay aligned with the automated release pipeline by reviewing [Dependencies](./workdocs/reports/DEPENDENCIES.md) after trying these recipes (updated on 2025-11-26).
 
 
 ### Related
@@ -254,11 +237,11 @@ If you have bug reports, questions or suggestions please [create a new issue](ht
 
 ## Contributing
 
-I am grateful for any contributions made to this project. Please read [this](./workdocs/98-Contributing.md) to get started.
+I am grateful for any contributions made to this project. Please read [this](./workdocs/tutorials/Contributing.md) to get started.
 
 ## Supporting
 
-The first and easiest way you can support it is by [Contributing](./workdocs/98-Contributing.md). Even just finding a typo in the documentation is important.
+The first and easiest way you can support it is by [Contributing](./workdocs/tutorials/Contributing.md). Even just finding a typo in the documentation is important.
 
 Financial support is always welcome and helps keep both me and the project alive and healthy.
 
